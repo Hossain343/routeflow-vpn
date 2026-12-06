@@ -80,6 +80,7 @@ async fn main() {
         }
     }
 
+    tokio::spawn(ui::restart_watcher(st.clone()));
     state::spawn_background(st.clone());
     state::spawn_health_watcher(st.clone());
 

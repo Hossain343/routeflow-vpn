@@ -65,6 +65,8 @@ pub struct Shared {
     pub release: Mutex<Option<ReleaseMeta>>,
     pub ui_addr: Mutex<Option<SocketAddr>>,
     pub ui_stop: Mutex<Option<watch::Sender<bool>>>,
+    /// apply_settings asks for the panel to move; ui::restart_watcher carries it out
+    pub ui_restart: Notify,
     pub quit: Notify,
     pub started: Instant,
 }
@@ -94,6 +96,7 @@ impl Shared {
             release: Mutex::new(None),
             ui_addr: Mutex::new(None),
             ui_stop: Mutex::new(None),
+            ui_restart: Notify::new(),
             quit: Notify::new(),
             started: Instant::now(),
         })
@@ -282,11 +285,7 @@ pub async fn apply_settings(st: &Arc<Shared>, mut new: Settings) -> Result<Vec<S
             let nic_ip = st.nic.load_full().map(|n| n.ip);
             let url = ui::ui_url(ui::ui_bind_ip(&new, nic_ip), new.ui_port, nic_ip);
             notes.push(format!("the panel is moving to {} - open that address (if the port is busy the next free one is used, see the log)", url));
-            let st2 = st.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let _ = ui::restart(st2).await;
-            });
+            st.ui_restart.notify_one();
         }
     }
     notes.push("new login, upstream and rules apply to new connections right away; connections already open finish on their old route".to_string());

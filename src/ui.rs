@@ -164,6 +164,18 @@ pub async fn start(st: Arc<Shared>) -> Option<String> {
     Some(ui_url(ip, addr.port(), nic_ip))
 }
 
+/// Waits for "move the panel" requests (sent by apply_settings through `ui_restart`) and carries
+/// them out. A separate long-lived task, so the settings code does not have to spawn UI code itself
+/// (that would make the compiler's Send check go around in a circle).
+pub async fn restart_watcher(st: Arc<Shared>) {
+    loop {
+        st.ui_restart.notified().await;
+        // let the answer to the save request leave through the old address first
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = restart(st.clone()).await;
+    }
+}
+
 /// Move the panel to the address/port currently in the settings.
 pub async fn restart(st: Arc<Shared>) -> Option<String> {
     let old = st.ui_stop.lock().unwrap_or_else(|e| e.into_inner()).take();
