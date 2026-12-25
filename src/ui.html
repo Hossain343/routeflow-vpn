@@ -125,6 +125,9 @@ pre#log{background:#0d1117;color:#c9d1d9;padding:10px;border-radius:8px;max-heig
   <div style="display:flex;gap:10px;align-items:center;margin-bottom:8px">
     <button id="tracesave">Routing debug log</button><span id="tracesaveinfo" class="mut"></span>
   </div>
+  <div style="display:flex;gap:10px;align-items:center;margin-bottom:8px">
+    <button id="failsave">Fail logs</button><span id="failsaveinfo" class="mut"></span>
+  </div>
   <div id="stats" class="mut" style="margin-bottom:8px"></div>
   <pre id="log"></pre>
 </div>
@@ -182,6 +185,9 @@ function render(){
   $('tracesave').textContent = state.trace_file ? 'Stop routing debug log' : 'Routing debug log';
   $('tracesave').className = state.trace_file ? 'primary' : '';
   $('tracesaveinfo').textContent = state.trace_file ? 'Recording routing details to '+state.trace_file : 'Records how every connection is routed (DNS answers, addresses tried, sockets, timings, route-table changes) into routing.log, routing2.log ... next to the program. Switch it on, reproduce the problem, switch it off.';
+  $('failsave').textContent = state.fail_file ? 'Stop fail logs' : 'Fail logs';
+  $('failsave').className = state.fail_file ? 'primary' : '';
+  $('failsaveinfo').textContent = state.fail_file ? 'Recording only blocked/failed connections to '+state.fail_file : 'Records ONLY connections that were blocked or failed into fails.log, fails2.log ... next to the program. Successful connections are not saved. Switch it on, reproduce the problem, switch it off.';
   $('uiurl').textContent = state.ui_url ? 'Panel: '+state.ui_url : '';
   $('logout').style.display = state.settings.ui_password ? '' : 'none';
   $('logsave').textContent = state.log_file ? 'Stop saving' : 'Log save';
@@ -219,6 +225,11 @@ $('test').onclick = async () => {
 $('tracesave').onclick = async () => {
   const r = await api('POST','/api/tracesave',{on: !state.trace_file});
   if(r.ok===false) say($('tracesaveinfo'), r.error, true);
+  poll();
+};
+$('failsave').onclick = async () => {
+  const r = await api('POST','/api/failsave',{on: !state.fail_file});
+  if(r.ok===false) say($('failsaveinfo'), r.error, true);
   poll();
 };
 $('logout').onclick = async () => { await api('POST','/logout'); location.reload(); };

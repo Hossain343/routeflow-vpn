@@ -22,6 +22,7 @@ struct Logger {
     tx: Mutex<Option<Sender<String>>>,
     session: Mutex<Option<Session>>,
     trace: Mutex<Option<Session>>,
+    fail: Mutex<Option<Session>>,
 }
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
@@ -38,6 +39,7 @@ pub fn init(path: PathBuf, cap: usize) {
         tx: Mutex::new(Some(tx)),
         session: Mutex::new(None),
         trace: Mutex::new(None),
+        fail: Mutex::new(None),
     };
     if LOGGER.set(logger).is_err() {
         return;
@@ -255,6 +257,50 @@ pub fn trace(msg: String) {
     if let Some(l) = LOGGER.get() {
         if let Some(s) = lock(&l.trace).as_ref() {
             let _ = s.tx.send(format!("{} TRACE {}", now_hms_ms(), msg));
+        }
+    }
+}
+
+/// "Fail logs": fails.log, fails2.log ... holds ONLY the connections that were blocked or failed
+/// (see `fail` below), nothing else — successful connections never reach this file.
+pub fn start_fail(dir: &Path) -> Result<PathBuf, String> {
+    let l = LOGGER.get().ok_or_else(|| "the logger is not running".to_string())?;
+    if let Some(s) = lock(&l.fail).as_ref() {
+        return Ok(s.path.clone());
+    }
+    let s = open_session(dir, "fails")?;
+    let path = s.path.clone();
+    // first line of the file, sent before the session is installed so no fail line can overtake it
+    let _ = s.tx.send(format!(
+        "{} INFO  fail log started: only blocked/failed connections are saved to {}",
+        now_hms(),
+        path.display()
+    ));
+    *lock(&l.fail) = Some(s);
+    log("INFO", format!("fail log started: only blocked/failed connections are saved to {}", path.display()));
+    Ok(path)
+}
+
+pub fn stop_fail() -> Option<PathBuf> {
+    let l = LOGGER.get()?;
+    let s = lock(&l.fail).take()?;
+    let _ = s.tx.send(format!("{} INFO  fail log stopped", now_hms()));
+    Some(s.path)
+}
+
+pub fn fail_path() -> Option<PathBuf> {
+    let l = LOGGER.get()?;
+    lock(&l.fail).as_ref().map(|s| s.path.clone())
+}
+
+/// One blocked/failed connection line for the fail log. It goes ONLY to the fail file (not the
+/// ring, the main log file, or the other saved logs): the call sites keep emitting their normal
+/// log line exactly as before, and this is the copy that is saved to the fail file. Does nothing
+/// unless the fail log is on (one mutex lock, only on the already-rare blocked/failed path).
+pub fn fail(msg: String) {
+    if let Some(l) = LOGGER.get() {
+        if let Some(s) = lock(&l.fail).as_ref() {
+            let _ = s.tx.send(format!("{} WARN  {}", now_hms(), msg));
         }
     }
 }

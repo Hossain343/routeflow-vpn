@@ -504,6 +504,22 @@ async fn api(st: &Arc<Shared>, method: &str, path: &str, query: &str, body: &[u8
                 None => (400, json!({ "ok": false, "error": "send {\"on\": true|false}" })),
             }
         }
+        ("POST", "/api/failsave") => {
+            let on = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("on").and_then(|x| x.as_bool()));
+            match on {
+                Some(true) => match logger::start_fail(&st.paths.base) {
+                    Ok(p) => (200, json!({ "ok": true, "file": p.display().to_string() })),
+                    Err(e) => (400, json!({ "ok": false, "error": e })),
+                },
+                Some(false) => {
+                    let p = logger::stop_fail();
+                    (200, json!({ "ok": true, "file": p.map(|x| x.display().to_string()) }))
+                }
+                None => (400, json!({ "ok": false, "error": "send {\"on\": true|false}" })),
+            }
+        }
         ("POST", "/api/speedtest") => (200, speedtest(st).await),
         ("POST", "/api/nic/refresh") => match state::refresh_nic(st).await {
             Ok(n) => (200, json!({ "ok": true, "ip": n.ip.to_string() })),
@@ -743,6 +759,7 @@ async fn state_json(st: &Arc<Shared>) -> serde_json::Value {
         "dns_cache": st.dns.cached_entries(),
         "log_file": logger::session_path().map(|p| p.display().to_string()),
         "trace_file": logger::trace_path().map(|p| p.display().to_string()),
+        "fail_file": logger::fail_path().map(|p| p.display().to_string()),
         "ui_url": ui_url_now,
         "uptime_secs": st.started.elapsed().as_secs(),
         "settings": &*s,
