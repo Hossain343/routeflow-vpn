@@ -170,6 +170,7 @@ pub async fn open_outbound(st: &Arc<Shared>, peer: SocketAddr, kind: &str, t: &T
     if t.is_loopback() {
         count_route(st, Route::Block);
         log_warn!("[{}] {} {} => BLOCK (loopback destinations are not allowed)", peer, kind, t.display());
+        log_fail!("[{}] {} {} => BLOCK (loopback destinations are not allowed)", peer, kind, t.display());
         return Err(ConnectError::Blocked("loopback destinations are not allowed".into()));
     }
     let d = decide(st, t);
@@ -180,6 +181,7 @@ pub async fn open_outbound(st: &Arc<Shared>, peer: SocketAddr, kind: &str, t: &T
     let res = match d.route {
         Route::Block => {
             count_route(st, Route::Block);
+            log_fail!("[{}] {} {} => {} ({})", peer, kind, t.display(), d.route.as_str(), d.reason);
             return Err(ConnectError::Blocked(format!("blocked by {}", d.reason)));
         }
         Route::Router => connect_router(st, t).await,
@@ -204,6 +206,7 @@ pub async fn open_outbound(st: &Arc<Shared>, peer: SocketAddr, kind: &str, t: &T
         Err(e) => {
             st.stats.failed.fetch_add(1, Ordering::Relaxed);
             log_warn!("[{}] {} {} => {} ({}) FAILED: {}", peer, kind, t.display(), d.route.as_str(), d.reason, e);
+            log_fail!("[{}] {} {} => {} ({}) FAILED: {}", peer, kind, t.display(), d.route.as_str(), d.reason, e);
             Err(e)
         }
     }
@@ -314,6 +317,7 @@ pub async fn sniff_connect(
         Route::Block => {
             spec.abort();
             count_route(st, Route::Block);
+            log_fail!("[{}] {} {} => {} ({})", peer, kind, t.display(), d.route.as_str(), d.reason);
             Err(ConnectError::Blocked(format!("blocked by {}", d.reason)))
         }
         Route::Router => {
@@ -326,6 +330,7 @@ pub async fn sniff_connect(
                 Err(e) => {
                     st.stats.failed.fetch_add(1, Ordering::Relaxed);
                     log_warn!("[{}] {} {} => ROUTER FAILED: {}", peer, kind, t.display(), e);
+                    log_fail!("[{}] {} {} => ROUTER FAILED: {}", peer, kind, t.display(), e);
                     Err(e)
                 }
             }
@@ -338,6 +343,7 @@ pub async fn sniff_connect(
             Ok(Err(e)) => {
                 st.stats.failed.fetch_add(1, Ordering::Relaxed);
                 log_warn!("[{}] {} {} => VPN FAILED: {}", peer, kind, t.display(), e);
+                log_fail!("[{}] {} {} => VPN FAILED: {}", peer, kind, t.display(), e);
                 Err(e)
             }
             Err(e) => Err(ConnectError::Other(format!("connect task failed: {}", e))),

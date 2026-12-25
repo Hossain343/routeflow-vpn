@@ -57,6 +57,34 @@ pub struct ReleaseMeta {
     pub files: Vec<FileMeta>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ForeignMeta {
+    pub tier: String,
+    pub version: String,
+    pub entries: usize,
+    pub size: u64,
+    pub sha256: String,
+    pub installed_at: u64,
+}
+
+pub fn load_foreign_manifest(st: &Arc<Shared>) {
+    match std::fs::read_to_string(st.paths.data.join("foreign_ads.json")) {
+        Ok(t) => match serde_json::from_str::<ForeignMeta>(&t) {
+            Ok(m) => {
+                log_info!("installed foreign ads list: {} version {} ({} entries)", m.tier, m.version, m.entries);
+                *st.foreign_release.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+            }
+            Err(e) => log_warn!("foreign_ads.json is unreadable ({}); it will be rewritten by the next foreign update", e),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log_warn!("cannot read foreign_ads.json: {}", e),
+    }
+}
+
+pub fn foreign_meta(st: &Arc<Shared>) -> Option<ForeignMeta> {
+    st.foreign_release.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub fn load_manifest(st: &Arc<Shared>) {
     match std::fs::read_to_string(&st.paths.manifest) {
         Ok(t) => match serde_json::from_str::<ReleaseMeta>(&t) {
@@ -253,6 +281,108 @@ pub async fn run(st: Arc<Shared>) {
     }
 }
 
+pub async fn run_foreign(st: Arc<Shared>) {
+    if st.updating.swap(true, Ordering::SeqCst) {
+        log_warn!("an update is already running");
+        return;
+    }
+    let res = update_foreign_inner(&st).await;
+    st.updating.store(false, Ordering::SeqCst);
+    match res {
+        Ok(()) => log_info!("foreign ads update finished"),
+        Err(e) => log_err!("foreign ads update failed: {}", e),
+    }
+}
+
+/// One HaGeZi tier file name (adblock folder). `normal` is published as multi.txt.
+fn foreign_file_for_tier(tier: &str) -> &'static str {
+    match tier {
+        "normal" => "multi.txt",
+        "light" => "light.txt",
+        "proplus" => "pro.plus.txt",
+        "ultimate" => "ultimate.txt",
+        _ => "pro.txt",
+    }
+}
+
+/// Download the HaGeZi foreign ads list and activate it. Same care as the Iranian lists:
+/// download -> validate (entry count, canary domains) -> install atomically -> reload the tables.
+/// Any failure leaves the old file and the old tables untouched. Runs inside the same `updating`
+/// flag as the Iranian update, so the two can never race.
+async fn update_foreign_inner(st: &Arc<Shared>) -> Result<(), String> {
+    let settings = st.settings.load_full();
+    let tier_raw = settings.foreign_ads_tier.trim().to_ascii_lowercase();
+    let tier = if matches!(tier_raw.as_str(), "pro" | "normal" | "light" | "proplus" | "ultimate") {
+        tier_raw
+    } else {
+        if !tier_raw.is_empty() {
+            log_warn!("foreign ads strength '{}' is unknown; using pro", settings.foreign_ads_tier);
+        }
+        "pro".to_string()
+    };
+    let file = foreign_file_for_tier(&tier);
+    let urls = [
+        format!("https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/{}", file),
+        format!("https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/{}", file),
+    ];
+    let up = st.upstream.load_full().current().await;
+    let client = build_client(up.as_ref())?;
+    log_info!(
+        "foreign ads update started (HaGeZi {}, downloads {})",
+        tier,
+        up.as_ref().map(|u| format!("through {}", u.describe())).unwrap_or_else(|| "over the normal route".into())
+    );
+    let mut bytes: Option<Vec<u8>> = None;
+    let mut last_err = String::from("no download link");
+    for url in &urls {
+        match get_bytes(&client, url).await {
+            Ok(b) => {
+                bytes = Some(b);
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    let bytes = match bytes {
+        Some(b) => b,
+        None => return Err(format!("HaGeZi {} could not be downloaded: {}", file, last_err)),
+    };
+    // validate before installing anything: entry count, version header, canary domains
+    let for_stats = bytes.clone();
+    let (entries, version, canary) = tokio::task::spawn_blocking(move || lists::foreign_stats(&for_stats))
+        .await
+        .map_err(|e| format!("list checker crashed: {}", e))??;
+    if let Some(c) = canary {
+        return Err(format!("the downloaded list contains {} - refusing to install it", c));
+    }
+    if entries < 50_000 {
+        return Err(format!("the downloaded list has only {} entries - refusing to install it", entries));
+    }
+    let sha = sha256_hex(&bytes);
+    let size = bytes.len() as u64;
+    write_atomic(&st.paths.data.join("foreign_ads.txt"), &bytes)?;
+    let meta = ForeignMeta {
+        tier: tier.clone(),
+        version: version.clone(),
+        entries,
+        size,
+        sha256: sha,
+        installed_at: unix_secs(),
+    };
+    match serde_json::to_string_pretty(&meta) {
+        Ok(text) => {
+            if let Err(e) = write_atomic(&st.paths.data.join("foreign_ads.json"), text.as_bytes()) {
+                log_warn!("foreign_ads.json could not be written: {}", e);
+            }
+        }
+        Err(e) => log_warn!("foreign_ads.json could not be encoded: {}", e),
+    }
+    *st.foreign_release.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
+    crate::state::reload_lists(st).await.map_err(|e| format!("foreign list installed but the tables could not be reloaded: {}", e))?;
+    log_info!("foreign ads installed: HaGeZi {} version {} ({} entries)", tier, version, entries);
+    Ok(())
+}
+
 async fn run_inner(st: &Arc<Shared>) -> Result<(), String> {
     let settings = st.settings.load_full();
     let up = st.upstream.load_full().current().await;
@@ -272,6 +402,9 @@ async fn run_inner(st: &Arc<Shared>) -> Result<(), String> {
             Ok(n) => log_info!("RIPE_IR.json updated: {} Iranian ranges", n),
             Err(e) => log_err!("RIPE_IR.json was NOT updated (old ranges stay active): {}", e),
         }
+    }
+    if let Err(e) = update_foreign_inner(&st).await {
+        log_err!("foreign ads list was NOT updated (old file and tables are unchanged): {}", e);
     }
     lists_res
 }
@@ -371,7 +504,8 @@ async fn stage_and_install(
     // ---- 3. build the NEW tables from the staging folder before touching anything
     let pref = st.settings.load_full().list_source.clone();
     let stage_for_parse = stage.clone();
-    let new_lists = tokio::task::spawn_blocking(move || lists::build_listset(&stage_for_parse, &pref))
+    let foreign_path = st.paths.data.join("foreign_ads.txt");
+    let new_lists = tokio::task::spawn_blocking(move || lists::build_listset(&stage_for_parse, &pref, &foreign_path))
         .await
         .map_err(|e| format!("list parser crashed: {}", e))??;
 
@@ -402,8 +536,8 @@ async fn stage_and_install(
     st.lists.store(Arc::new(new_lists));
     *st.release.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
     log_info!(
-        "lists installed: release {} ({}): {} Iranian, {} ads, {} proxy-category domains",
-        tag, info.source, info.iran, info.ads, info.proxy
+        "lists installed: release {} ({}): {} Iranian, {} ads, {} foreign ads, {} proxy-category domains",
+        tag, info.source, info.iran, info.ads, info.foreign_ads, info.proxy
     );
     for n in &info.notes {
         log_info!("lists: {}", n);

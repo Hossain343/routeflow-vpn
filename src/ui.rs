@@ -504,6 +504,30 @@ async fn api(st: &Arc<Shared>, method: &str, path: &str, query: &str, body: &[u8
                 None => (400, json!({ "ok": false, "error": "send {\"on\": true|false}" })),
             }
         }
+        ("POST", "/api/failsave") => {
+            let on = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("on").and_then(|x| x.as_bool()));
+            match on {
+                Some(true) => match logger::start_fail(&st.paths.base) {
+                    Ok(p) => (200, json!({ "ok": true, "file": p.display().to_string() })),
+                    Err(e) => (400, json!({ "ok": false, "error": e })),
+                },
+                Some(false) => {
+                    let p = logger::stop_fail();
+                    (200, json!({ "ok": true, "file": p.map(|x| x.display().to_string()) }))
+                }
+                None => (400, json!({ "ok": false, "error": "send {\"on\": true|false}" })),
+            }
+        }
+        ("POST", "/api/foreign-update") => {
+            if st.updating.load(Ordering::SeqCst) {
+                (409, json!({ "ok": false, "error": "an update is already running" }))
+            } else {
+                tokio::spawn(update::run_foreign(st.clone()));
+                (202, json!({ "ok": true }))
+            }
+        }
         ("POST", "/api/speedtest") => (200, speedtest(st).await),
         ("POST", "/api/nic/refresh") => match state::refresh_nic(st).await {
             Ok(n) => (200, json!({ "ok": true, "ip": n.ip.to_string() })),
@@ -704,6 +728,15 @@ async fn state_json(st: &Arc<Shared>) -> serde_json::Value {
             "verified": m.files.iter().filter(|f| f.verified).count(),
         })
     });
+    let foreign_json = update::foreign_meta(st).map(|m| {
+        json!({
+            "tier": m.tier,
+            "version": m.version,
+            "entries": m.entries,
+            "size": m.size,
+            "installed_at": fmt_utc(m.installed_at),
+        })
+    });
     let nic_json = nic.as_ref().map(|n| {
         json!({
             "name": n.name,
@@ -727,6 +760,7 @@ async fn state_json(st: &Arc<Shared>) -> serde_json::Value {
             "source": lists.info.source,
             "iran": lists.info.iran,
             "ads": lists.info.ads,
+            "foreign_ads": lists.info.foreign_ads,
             "proxy": lists.info.proxy,
             "notes": lists.info.notes,
         },
@@ -743,6 +777,8 @@ async fn state_json(st: &Arc<Shared>) -> serde_json::Value {
         "dns_cache": st.dns.cached_entries(),
         "log_file": logger::session_path().map(|p| p.display().to_string()),
         "trace_file": logger::trace_path().map(|p| p.display().to_string()),
+        "fail_file": logger::fail_path().map(|p| p.display().to_string()),
+        "foreign": foreign_json,
         "ui_url": ui_url_now,
         "uptime_secs": st.started.elapsed().as_secs(),
         "settings": &*s,

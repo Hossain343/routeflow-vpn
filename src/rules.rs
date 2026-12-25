@@ -3,7 +3,8 @@
 //! Precedence (first match wins) for a domain:
 //!   1 router_divert.json  -> ROUTER        4 proxy category (optional) -> VPN
 //!   2 vpn_divert.json     -> VPN           5 iran-hosted-domains list  -> ROUTER
-//!   3 ads list (optional) -> BLOCK         6 *.ir (optional)           -> ROUTER
+//!   3 ads lists (optional): Iranian, then foreign (HaGeZi) -> BLOCK
+//!                                                6 *.ir (optional)           -> ROUTER
 //!                                          7 everything else           -> VPN (no lookups)
 //! and for an IP: router_divert, vpn_divert, LAN, RIPE Iran ranges (-> ROUTER), else VPN.
 use ahash::AHashSet;
@@ -42,6 +43,7 @@ impl Decision {
 #[derive(Clone, Copy, Debug)]
 pub struct Flags {
     pub ads_block: bool,
+    pub foreign_ads_block: bool,
     pub use_proxy_category: bool,
     pub domestic_tld_direct: bool,
 }
@@ -248,6 +250,7 @@ pub struct ListInfo {
     pub source: String,
     pub iran: usize,
     pub ads: usize,
+    pub foreign_ads: usize,
     pub proxy: usize,
     pub regex_skipped: usize,
     pub notes: Vec<String>,
@@ -257,6 +260,7 @@ pub struct ListInfo {
 pub struct ListSet {
     pub iran: DomainSet,
     pub ads: DomainSet,
+    pub foreign_ads: DomainSet,
     pub proxy: DomainSet,
     pub info: ListInfo,
 }
@@ -290,6 +294,9 @@ pub fn decide_host(host: &str, lists: &ListSet, dv: &Diverts, f: &Flags) -> Deci
     }
     if f.ads_block && lists.ads.matches(host) {
         return Decision::new(Route::Block, "ads-block");
+    }
+    if f.foreign_ads_block && lists.foreign_ads.matches(host) {
+        return Decision::new(Route::Block, "foreign-ads-block");
     }
     if f.use_proxy_category && lists.proxy.matches(host) {
         return Decision::new(Route::Vpn, "proxy-category");
@@ -373,12 +380,13 @@ mod tests {
         let mut lists = ListSet::default();
         lists.iran.add_suffix("digikala.com");
         lists.ads.add_suffix("ads.digikala.com");
+        lists.foreign_ads.add_suffix("doubleclick.net");
         lists.proxy.add_suffix("blocked-in-iran.ir");
         let mut dv = Diverts::default();
         dv.router.domains.add_suffix("forced-router.com");
         dv.vpn.domains.add_suffix("forced-vpn.ir");
         dv.vpn.domains.add_suffix("digikala.com");
-        let f = Flags { ads_block: true, use_proxy_category: true, domestic_tld_direct: true };
+        let f = Flags { ads_block: true, foreign_ads_block: true, use_proxy_category: true, domestic_tld_direct: true };
         assert_eq!(decide_host("forced-router.com", &lists, &dv, &f).route, Route::Router);
         assert_eq!(decide_host("forced-vpn.ir", &lists, &dv, &f).route, Route::Vpn);
         // vpn_divert beats the Iran list
@@ -390,6 +398,13 @@ mod tests {
         let dv2 = Diverts::default();
         assert_eq!(decide_host("ads.digikala.com", &lists, &dv2, &f2).route, Route::Router);
         assert_eq!(decide_host("ads.digikala.com", &lists, &dv2, &f).route, Route::Block);
+        // foreign ads: blocked by its own flag, and vpn_divert still wins over it (the escape hatch)
+        assert_eq!(decide_host("ads.doubleclick.net", &lists, &dv, &f).reason, "foreign-ads-block");
+        let f3 = Flags { foreign_ads_block: false, ..f };
+        assert_eq!(decide_host("ads.doubleclick.net", &lists, &dv, &f3).route, Route::Vpn);
+        let mut dv3 = Diverts::default();
+        dv3.vpn.domains.add_suffix("doubleclick.net");
+        assert_eq!(decide_host("doubleclick.net", &lists, &dv3, &f).reason, "vpn_divert");
     }
 }
 

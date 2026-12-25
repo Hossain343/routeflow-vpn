@@ -19,6 +19,10 @@ macro_rules! log_err {
 macro_rules! log_trace {
     ($($a:tt)*) => { if $crate::logger::trace_on() { $crate::logger::trace(format!($($a)*)) } };
 }
+/// One blocked/failed connection line for the fail log; does nothing unless that log is on.
+macro_rules! log_fail {
+    ($($a:tt)*) => { $crate::logger::fail(format!($($a)*)) };
+}
 
 mod config;
 mod dns;
@@ -95,6 +99,7 @@ async fn main() {
     }
     log_info!("bye");
     let _ = logger::stop_session();
+    let _ = logger::stop_fail();
     // give the log writer thread a moment to flush the last lines
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 }

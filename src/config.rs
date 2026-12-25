@@ -58,6 +58,9 @@ pub struct Settings {
     pub router_ip: String,  // "auto" or the modem IPv4
     // --- lists / rules (iran-hosted-domains)
     pub ads_block: bool,
+    pub foreign_ads_block: bool,    // block foreign ads/trackers (HaGeZi list)
+    pub foreign_ads_tier: String,   // pro | normal | light | proplus | ultimate
+    pub foreign_auto_update_hours: u32, // 0 = never (its own automatic update)
     pub use_proxy_category: bool,   // domains blocked inside Iran -> VPN
     pub domestic_tld_direct: bool,  // every *.ir -> modem
     pub list_source: String,        // auto | dat | text
@@ -98,6 +101,9 @@ impl Default for Settings {
             nic_ip: "auto".into(),
             router_ip: "auto".into(),
             ads_block: false,
+            foreign_ads_block: false,
+            foreign_ads_tier: "pro".into(),
+            foreign_auto_update_hours: 0,
             use_proxy_category: true,
             domestic_tld_direct: true,
             list_source: "auto".into(),
@@ -158,6 +164,9 @@ impl Settings {
         check_auto_or_ipv4("router_ip", &self.router_ip)?;
         if !matches!(self.list_source.as_str(), "auto" | "dat" | "text") {
             return Err("list_source must be auto, dat or text".into());
+        }
+        if !matches!(self.foreign_ads_tier.as_str(), "pro" | "normal" | "light" | "proplus" | "ultimate") {
+            return Err("foreign ads strength must be pro, normal, light, proplus or ultimate".into());
         }
         let tag = self.release_tag.trim();
         let tag_ok = tag == "latest"

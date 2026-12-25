@@ -23,10 +23,11 @@ system-wide VPN). The settings UI is a web page on 127.0.0.1 (opened automatical
 | `data/iran-hosted-domains/` | every downloaded release file |
 | `data/release.json` | manifest: tag, time, size + SHA-256 of each file, verified yes/no |
 | `vpnshare.log` | rotating log (5 MB), the UI shows the last 100 lines |
+| `data/foreign_ads.txt` | downloaded HaGeZi foreign ads blocklist (optional; its own panel section downloads and updates it) |
 
 ## Routing order (first match wins)
 
-Domains: router_divert, vpn_divert, ads block (optional) -> BLOCK, proxy category (optional) -> VPN,
+Domains: router_divert, vpn_divert, ads blocks (optional: Iranian + foreign/HaGeZi) -> BLOCK, proxy category (optional) -> VPN,
 Iran list -> modem, `*.ir` (optional) -> modem, everything else -> VPN with no lookup at all.
 IPs: router_divert, vpn_divert, LAN, Iranian ranges (RIPE_IR.json) -> modem, everything else -> VPN.
 
