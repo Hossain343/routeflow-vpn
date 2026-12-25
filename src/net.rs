@@ -1,11 +1,12 @@
 //! Windows networking glue: finding the real (physical) network card and the modem, sockets that
 //! are forced out of that card even while a VPN owns the default route, firewall rules, browser.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+use crate::rules::IpSet;
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 #[derive(Clone, Debug)]
@@ -184,25 +185,49 @@ fn force_udp(_sock: &std::net::UdpSocket, _index: u32) -> io::Result<()> {
 
 // ------------------------------------------------------------------ sockets bound to the modem card
 
-// ------------------------------------------------------------------ per-destination host routes
+// ------------------------------------------------------------------ routes through the modem card
 //
-// Some VPNs remove or hide the default route of the real network card. Then a socket that is
-// locked to that card can still talk to the modem itself (on-link, so the modem DNS works) but
-// every remote address fails with "network unreachable" (WSAENETUNREACH, 10051). In that case a
-// /32 route "this address -> via the modem, on the real card" is added (needs Administrator).
-// A /32 beats any VPN route by longest-prefix match, so only that one address is affected.
-// Added routes are remembered in data/host_routes.txt and removed on exit / next start.
+// Why routes at all: while a VPN owns the default route, a socket that is bound to the modem card
+// is still refused ("network unreachable", WSAENETUNREACH 10051) for remote addresses. A route
+// "this address -> via the modem, on the real card" makes it work.
+//
+// A routing-table entry is machine-wide, so it must never leak into VPN traffic:
+//  * addresses inside the Iranian ranges get ONE route for the largest Iranian block around them
+//    (few routes, no VPN traffic is expected in Iranian space) and it stays until exit;
+//  * every other address gets a single /32 route that is HELD by a lease while a connection uses
+//    it and REMOVED once idle (ROUTE_IDLE);
+//  * before a VPN connection is made to an address, an idle modem route for it is removed first
+//    (prepare_vpn_destination), and a real overlap (same address needed by both) is logged.
+// Routes are recorded in data/host_routes.txt and removed on exit / at the next start.
 
 const MAX_HOST_ROUTES: usize = 1500;
+/// A /32 modem route nobody holds a lease on for this long is removed.
+pub const ROUTE_IDLE: Duration = Duration::from_secs(120);
 
-fn routes() -> &'static Mutex<HashSet<Ipv4Addr>> {
-    static R: OnceLock<Mutex<HashSet<Ipv4Addr>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashSet::new()))
+type RouteKey = (Ipv4Addr, u8);
+
+struct RouteEntry {
+    active: usize,
+    last_used: std::time::Instant,
+    /// never swept while the program runs (Iranian blocks, adopted routes)
+    keep: bool,
+    /// we created it (only owned routes are ever deleted)
+    owned: bool,
+}
+
+fn routes() -> &'static Mutex<HashMap<RouteKey, RouteEntry>> {
+    static R: OnceLock<Mutex<HashMap<RouteKey, RouteEntry>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn route_lock() -> &'static tokio::sync::Mutex<()> {
     static L: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     L.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn warned() -> &'static Mutex<HashSet<Ipv4Addr>> {
+    static W: OnceLock<Mutex<HashSet<Ipv4Addr>>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 static ROUTE_LOG: OnceLock<PathBuf> = OnceLock::new();
@@ -211,77 +236,213 @@ pub fn init_route_log(path: PathBuf) {
     let _ = ROUTE_LOG.set(path);
 }
 
-fn already_routed(ip: Ipv4Addr) -> bool {
-    routes().lock().unwrap_or_else(|e| e.into_inner()).contains(&ip)
-}
-
 /// WSAENETUNREACH / WSAEHOSTUNREACH
 pub fn is_unreachable(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(10051) | Some(10065))
 }
 
-pub async fn ensure_host_route(nic: &NicInfo, ip: Ipv4Addr) -> Result<(), String> {
+fn mask_of(prefix: u8) -> Ipv4Addr {
+    let bits: u32 = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix)) };
+    Ipv4Addr::from(bits)
+}
+
+fn route_covers(key: &RouteKey, ip: Ipv4Addr) -> bool {
+    (u32::from(ip) & u32::from(mask_of(key.1))) == u32::from(key.0)
+}
+
+/// Keeps a modem route alive while a connection (or UDP association) uses it.
+pub struct RouteLease {
+    key: Option<RouteKey>,
+}
+
+impl Drop for RouteLease {
+    fn drop(&mut self) {
+        if let Some(k) = self.key.take() {
+            let mut m = routes().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = m.get_mut(&k) {
+                e.active = e.active.saturating_sub(1);
+                e.last_used = std::time::Instant::now();
+            }
+        }
+    }
+}
+
+/// A lease on an existing route that covers `ip`, if there is one.
+pub fn take_existing_lease(ip: Ipv4Addr) -> Option<RouteLease> {
+    let mut m = routes().lock().unwrap_or_else(|e| e.into_inner());
+    let k: RouteKey = m.keys().copied().find(|k| route_covers(k, ip))?;
+    if let Some(e) = m.get_mut(&k) {
+        e.active += 1;
+        e.last_used = std::time::Instant::now();
+    }
+    Some(RouteLease { key: Some(k) })
+}
+
+fn delete_route_key(key: RouteKey) {
+    let _ = hidden_command("route")
+        .args(["delete", &key.0.to_string(), "mask", &mask_of(key.1).to_string()])
+        .output();
+}
+
+fn route_present(key: RouteKey, gw: Ipv4Addr) -> bool {
+    let text = match run_route_print() {
+        Ok(t) => t,
+        Err(_) => return false,
+    };
+    let (n, m, g) = (key.0.to_string(), mask_of(key.1).to_string(), gw.to_string());
+    text.lines().any(|l| {
+        let p: Vec<&str> = l.split_whitespace().collect();
+        p.len() >= 5 && p[0] == n && p[1] == m && p[2] == g
+    })
+}
+
+/// Make sure the modem card can reach `ip` and return a lease that keeps that route alive.
+/// `block` = the Iranian block around `ip` (from RIPE_IR.json) when there is one.
+pub async fn lease_route(nic: &NicInfo, ip: Ipv4Addr, block: Option<(Ipv4Addr, u8)>) -> Result<RouteLease, String> {
     let gw = nic.gateway.ok_or_else(|| "the modem address is unknown".to_string())?;
     let _guard = route_lock().lock().await;
-    if already_routed(ip) {
-        return Ok(());
+    if let Some(l) = take_existing_lease(ip) {
+        return Ok(l);
     }
     let count = routes().lock().unwrap_or_else(|e| e.into_inner()).len();
     if count >= MAX_HOST_ROUTES {
-        return Err(format!("{} host routes were already added; not adding more", MAX_HOST_ROUTES));
+        return Err(format!("{} routes were already added; not adding more", MAX_HOST_ROUTES));
     }
-    let (ip_s, gw_s, idx_s) = (ip.to_string(), gw.to_string(), nic.index.to_string());
+    let (key, keep): (RouteKey, bool) = match block {
+        Some(b) if b.1 < 32 => (b, true),
+        _ => ((ip, 32u8), false),
+    };
+    let (net_s, mask_s, gw_s, idx_s) = (key.0.to_string(), mask_of(key.1).to_string(), gw.to_string(), nic.index.to_string());
+    let t0 = std::time::Instant::now();
     let out = tokio::task::spawn_blocking(move || {
         hidden_command("route")
-            .args(["add", &ip_s, "mask", "255.255.255.255", &gw_s, "metric", "1", "if", &idx_s])
+            .args(["add", &net_s, "mask", &mask_s, &gw_s, "metric", "1", "if", &idx_s])
             .output()
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| format!("cannot run 'route add': {}", e))?;
+    let mut owned = true;
     if !out.status.success() {
-        let text = format!("{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        let text = text.trim().to_string();
-        let hint = if text.to_ascii_lowercase().contains("elevation") {
-            " (run the program as Administrator)"
-        } else {
-            ""
-        };
-        return Err(format!("'route add {}' failed: {}{}", ip, text, hint));
+        let present = tokio::task::spawn_blocking(move || route_present(key, gw)).await.unwrap_or(false);
+        if !present {
+            let text = format!("{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let text = text.trim().to_string();
+            let hint = if text.to_ascii_lowercase().contains("elevation") {
+                " (run the program as Administrator)"
+            } else {
+                ""
+            };
+            return Err(format!("'route add {}/{}' failed: {}{}", key.0, key.1, text, hint));
+        }
+        // the same route is already there (left over from an earlier run): use it, but it is not ours to delete
+        owned = false;
     }
-    routes().lock().unwrap_or_else(|e| e.into_inner()).insert(ip);
-    if let Some(p) = ROUTE_LOG.get() {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-            let _ = writeln!(f, "{}", ip);
+    routes().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        key,
+        RouteEntry { active: 1, last_used: std::time::Instant::now(), keep: keep || !owned, owned },
+    );
+    if owned {
+        if let Some(p) = ROUTE_LOG.get() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                let _ = writeln!(f, "{}/{}", key.0, key.1);
+            }
         }
     }
     log_info!(
-        "added a host route {} via the modem {} on {} (the VPN had hidden the default route of the modem card)",
-        ip, gw, nic.name
+        "{} {}/{} via the modem {} on {} ({} ms; the VPN's default route outranks the modem card's){}",
+        if owned { "added a route for" } else { "using the existing route for" },
+        key.0,
+        key.1,
+        gw,
+        nic.name,
+        t0.elapsed().as_millis(),
+        if keep { " - an Iranian address block, kept until exit" } else { " - removed again when idle" }
     );
-    Ok(())
+    Ok(RouteLease { key: Some(key) })
 }
 
-fn delete_route(ip: Ipv4Addr) {
-    let _ = hidden_command("route")
-        .args(["delete", &ip.to_string(), "mask", "255.255.255.255"])
-        .output();
-}
-
-/// Remove every host route this run added. Returns how many.
-pub fn cleanup_host_routes() -> usize {
-    let list: Vec<Ipv4Addr> = {
-        let mut g = routes().lock().unwrap_or_else(|e| e.into_inner());
-        g.drain().collect()
+/// Remove /32 modem routes that no connection holds any more. Returns how many.
+pub fn sweep_idle_routes(max_idle: Duration) -> usize {
+    let victims: Vec<RouteKey> = {
+        let mut m = routes().lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let v: Vec<RouteKey> = m
+            .iter()
+            .filter(|(_, e)| e.owned && !e.keep && e.active == 0 && now.duration_since(e.last_used) > max_idle)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in &v {
+            m.remove(k);
+        }
+        v
     };
-    for ip in &list {
-        delete_route(*ip);
+    for k in &victims {
+        delete_route_key(*k);
+    }
+    victims.len()
+}
+
+/// Call before a connection to `ip` is made through the VPN. A modem route for that address that
+/// nobody is using is removed so the VPN really carries it; if a connection is using it, the
+/// overlap (the address is shared) is logged once.
+pub async fn prepare_vpn_destination(ip: Ipv4Addr) {
+    let mut delete: Option<RouteKey> = None;
+    let mut conflict: Option<(RouteKey, usize)> = None;
+    {
+        let mut m = routes().lock().unwrap_or_else(|e| e.into_inner());
+        if m.is_empty() {
+            return;
+        }
+        let found: Option<RouteKey> = m.keys().copied().find(|k| route_covers(k, ip));
+        if let Some(k) = found {
+            let mut remove = false;
+            if let Some(e) = m.get(&k) {
+                if e.owned && !e.keep && e.active == 0 {
+                    remove = true;
+                } else {
+                    conflict = Some((k, e.active));
+                }
+            }
+            if remove {
+                m.remove(&k);
+                delete = Some(k);
+            }
+        }
+    }
+    if let Some(k) = delete {
+        let _ = tokio::task::spawn_blocking(move || delete_route_key(k)).await;
+        log_trace!("VPN route: removed the idle modem route {}/{} so {} is carried by the VPN", k.0, k.1, ip);
+    } else if let Some((k, active)) = conflict {
+        let first = {
+            let mut w = warned().lock().unwrap_or_else(|e| e.into_inner());
+            w.len() < 512 && w.insert(ip)
+        };
+        if first {
+            log_warn!(
+                "{} is needed through the VPN but lies inside {}/{} that the modem carries for {} connection(s); this connection leaves through the modem too (a shared address cannot go both ways)",
+                ip, k.0, k.1, active
+            );
+        }
+    }
+}
+
+/// Remove every route this run added. Returns how many.
+pub fn cleanup_host_routes() -> usize {
+    let owned: Vec<RouteKey> = {
+        let mut m = routes().lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<RouteKey> = m.iter().filter(|(_, e)| e.owned).map(|(k, _)| *k).collect();
+        m.clear();
+        keys
+    };
+    for k in &owned {
+        delete_route_key(*k);
     }
     if let Some(p) = ROUTE_LOG.get() {
         let _ = std::fs::remove_file(p);
     }
-    list.len()
+    owned.len()
 }
 
 /// Remove routes a previous run (crash, closed window) left behind.
@@ -292,8 +453,16 @@ pub fn cleanup_stale_routes(path: &Path) -> usize {
     };
     let mut n = 0;
     for line in text.lines() {
-        if let Ok(ip) = line.trim().parse::<Ipv4Addr>() {
-            delete_route(ip);
+        let line = line.trim();
+        let (a, p) = match line.split_once('/') {
+            Some((a, p)) => (a, p.parse::<u8>().unwrap_or(32)),
+            None => (line, 32u8),
+        };
+        if p > 32 {
+            continue;
+        }
+        if let Ok(ip) = a.parse::<Ipv4Addr>() {
+            delete_route_key((ip, p));
             n += 1;
         }
     }
@@ -374,13 +543,14 @@ fn nic_ctx(nic: &NicInfo, e: io::Error) -> io::Error {
 }
 
 /// TCP connection through the real network card. If Windows says the network is unreachable
-/// (the VPN hid the card's default route) a host route via the modem is added and it retries once.
-pub async fn connect_tcp_on_nic(nic: &NicInfo, ip: IpAddr, port: u16) -> io::Result<TcpStream> {
+/// (the VPN's default route outranks the card's) a route through the modem is added and it retries
+/// once. The returned lease (if any) must be kept for as long as the connection lives.
+pub async fn connect_tcp_on_nic(nic: &NicInfo, ip: IpAddr, port: u16, ir: &IpSet) -> io::Result<(TcpStream, Option<RouteLease>)> {
     let t0 = std::time::Instant::now();
-    let r = connect_with_fallback(nic, ip, port).await;
+    let r = connect_with_fallback(nic, ip, port, ir).await;
     let gw = nic.gateway.map(|g| g.to_string()).unwrap_or_else(|| "unknown".to_string());
     match &r {
-        Ok(s) => log_trace!(
+        Ok((s, _)) => log_trace!(
             "ROUTER connect {}:{} through {} {} (interface {}, modem {}): connected from {} in {} ms",
             ip, port, nic.name, nic.ip, nic.index, gw,
             s.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".to_string()),
@@ -394,19 +564,30 @@ pub async fn connect_tcp_on_nic(nic: &NicInfo, ip: IpAddr, port: u16) -> io::Res
     r
 }
 
-async fn connect_with_fallback(nic: &NicInfo, ip: IpAddr, port: u16) -> io::Result<TcpStream> {
+async fn connect_with_fallback(nic: &NicInfo, ip: IpAddr, port: u16, ir: &IpSet) -> io::Result<(TcpStream, Option<RouteLease>)> {
+    let v4: Option<Ipv4Addr> = match ip {
+        IpAddr::V4(v) => Some(v),
+        IpAddr::V6(_) => None,
+    };
+    // take the lease BEFORE connecting, so the idle sweeper cannot remove the route under us
+    let pre = v4.and_then(take_existing_lease);
     match connect_once(nic, ip, port).await {
-        Ok(s) => Ok(s),
+        Ok(s) => Ok((s, pre)),
         Err(e) if is_unreachable(&e) => {
-            let v4 = match ip {
-                IpAddr::V4(v) => v,
-                IpAddr::V6(_) => return Err(nic_ctx(nic, e)),
+            drop(pre);
+            let v4 = match v4 {
+                Some(v) => v,
+                None => return Err(nic_ctx(nic, e)),
             };
-            if already_routed(v4) {
-                return Err(nic_ctx(nic, e));
-            }
-            match ensure_host_route(nic, v4).await {
-                Ok(()) => connect_once(nic, ip, port).await.map_err(|e2| nic_ctx(nic, e2)),
+            log_trace!(
+                "ROUTER connect {}:{}: Windows refused the first attempt ({}); the modem card has no usable route to this address, adding one",
+                ip, port, e
+            );
+            match lease_route(nic, v4, ir.block_containing(v4, 12)).await {
+                Ok(lease) => match connect_once(nic, ip, port).await {
+                    Ok(s) => Ok((s, Some(lease))),
+                    Err(e2) => Err(nic_ctx(nic, e2)),
+                },
                 Err(msg) => {
                     let kind = e.kind();
                     Err(io::Error::new(

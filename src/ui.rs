@@ -454,7 +454,10 @@ async fn api(st: &Arc<Shared>, method: &str, path: &str, query: &str, body: &[u8
         }
         ("POST", "/api/test") => {
             let _ = state::refresh_nic(st).await;
-            let (a, b) = tokio::join!(probe(st, false), probe(st, true));
+            // one after the other: both routes may meet the same address, and a modem route made for
+            // one must not be in place while the other connects
+            let a = probe(st, false).await;
+            let b = probe(st, true).await;
             (200, json!({ "vpn": a, "router": b }))
         }
         ("POST", "/api/logsave") => {
@@ -517,7 +520,7 @@ async fn api(st: &Arc<Shared>, method: &str, path: &str, query: &str, body: &[u8
 async fn open_route(st: &Arc<Shared>, via_router: bool, host: &str) -> Result<TcpStream, String> {
     let t = Target::new(host, 80);
     let r = if via_router {
-        proxy::connect_router(st, &t).await
+        proxy::connect_router(st, &t).await.map(|(s, _lease)| s)
     } else {
         proxy::connect_vpn_target(st, &t).await
     };

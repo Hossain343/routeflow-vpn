@@ -381,6 +381,12 @@ pub fn spawn_health_watcher(st: Arc<Shared>) {
         loop {
             tick.tick().await;
             n = n.wrapping_add(1);
+            if n % 2 == 0 {
+                let removed = tokio::task::spawn_blocking(|| net::sweep_idle_routes(net::ROUTE_IDLE)).await.unwrap_or(0);
+                if removed > 0 {
+                    log_trace!("removed {} idle routes of the modem card", removed);
+                }
+            }
             let nic = match st.nic.load_full() {
                 Some(x) => x,
                 None => {

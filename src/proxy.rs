@@ -1,6 +1,6 @@
 //! Listener, per-connection routing, outbound connections and the TCP relay.
 use crate::config::Settings;
-use crate::net::{self, NicInfo};
+use crate::net::{self, NicInfo, RouteLease};
 use crate::rules::{self, Decision, Route};
 use crate::state::{flags_of, Shared};
 use crate::upstream;
@@ -118,10 +118,11 @@ pub fn no_nic_error() -> ConnectError {
 }
 
 /// Straight out of the modem. Names are resolved by the modem's DNS first.
-pub async fn connect_router(st: &Shared, t: &Target) -> Result<TcpStream, ConnectError> {
+pub async fn connect_router(st: &Shared, t: &Target) -> Result<(TcpStream, Option<RouteLease>), ConnectError> {
     let nic = st.nic.load_full().ok_or_else(no_nic_error)?;
+    let ir = st.ir.load_full();
     match &t.host {
-        Host::Ip(ip) => net::connect_tcp_on_nic(&nic, *ip, t.port).await.map_err(ConnectError::from_io),
+        Host::Ip(ip) => net::connect_tcp_on_nic(&nic, *ip, t.port, &ir).await.map_err(ConnectError::from_io),
         Host::Name(name) => {
             let s = st.settings.load_full();
             let server = dns_server(&s, &nic).ok_or_else(|| {
@@ -130,8 +131,8 @@ pub async fn connect_router(st: &Shared, t: &Target) -> Result<TcpStream, Connec
             let ips = st.dns.resolve(&nic, server, name).await.map_err(ConnectError::Dns)?;
             let mut last = ConnectError::Other("no address to try".into());
             for ip in ips.into_iter().take(4) {
-                match net::connect_tcp_on_nic(&nic, ip, t.port).await {
-                    Ok(s) => return Ok(s),
+                match net::connect_tcp_on_nic(&nic, ip, t.port, &ir).await {
+                    Ok(r) => return Ok(r),
                     Err(e) => last = ConnectError::from_io(e),
                 }
             }
@@ -152,6 +153,8 @@ pub async fn connect_vpn_target(st: &Shared, t: &Target) -> Result<TcpStream, Co
 pub struct Opened {
     pub stream: TcpStream,
     pub route: Route,
+    /// keeps the modem route alive while the connection lives
+    pub lease: Option<RouteLease>,
 }
 
 fn count_route(st: &Shared, r: Route) {
@@ -180,10 +183,10 @@ pub async fn open_outbound(st: &Arc<Shared>, peer: SocketAddr, kind: &str, t: &T
             return Err(ConnectError::Blocked(format!("blocked by {}", d.reason)));
         }
         Route::Router => connect_router(st, t).await,
-        Route::Vpn => connect_vpn_target(st, t).await,
+        Route::Vpn => connect_vpn_target(st, t).await.map(|s| (s, None)),
     };
     match res {
-        Ok(stream) => {
+        Ok((stream, lease)) => {
             count_route(st, d.route);
             log_trace!(
                 "[{}] {} {} => {} ({}): outgoing connection ready in {} ms (local socket {}, remote socket {})",
@@ -196,7 +199,7 @@ pub async fn open_outbound(st: &Arc<Shared>, peer: SocketAddr, kind: &str, t: &T
                 stream.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".to_string()),
                 stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".to_string())
             );
-            Ok(Opened { stream, route: d.route })
+            Ok(Opened { stream, route: d.route, lease })
         }
         Err(e) => {
             st.stats.failed.fetch_add(1, Ordering::Relaxed);
@@ -259,7 +262,7 @@ pub async fn sniff_connect(
     kind: &str,
     t: &Target,
     ok_reply: &[u8],
-) -> Result<Option<(TcpStream, Vec<u8>, Route)>, ConnectError> {
+) -> Result<Option<(TcpStream, Vec<u8>, Route, Option<RouteLease>)>, ConnectError> {
     let (st2, t2) = (st.clone(), t.clone());
     let spec: JoinHandle<Result<TcpStream, ConnectError>> =
         tokio::spawn(async move { connect_vpn_target(&st2, &t2).await });
@@ -316,9 +319,9 @@ pub async fn sniff_connect(
         Route::Router => {
             spec.abort();
             match connect_router(st, t).await {
-                Ok(s) => {
+                Ok((s, lease)) => {
                     count_route(st, Route::Router);
-                    Ok(Some((s, first, Route::Router)))
+                    Ok(Some((s, first, Route::Router, lease)))
                 }
                 Err(e) => {
                     st.stats.failed.fetch_add(1, Ordering::Relaxed);
@@ -330,7 +333,7 @@ pub async fn sniff_connect(
         Route::Vpn => match spec.await {
             Ok(Ok(s)) => {
                 count_route(st, Route::Vpn);
-                Ok(Some((s, first, Route::Vpn)))
+                Ok(Some((s, first, Route::Vpn, None)))
             }
             Ok(Err(e)) => {
                 st.stats.failed.fetch_add(1, Ordering::Relaxed);

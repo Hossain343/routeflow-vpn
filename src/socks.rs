@@ -138,7 +138,7 @@ async fn serve(st: &Arc<Shared>, client: &mut TcpStream, peer: SocketAddr) -> io
 
 async fn connect(st: &Arc<Shared>, client: &mut TcpStream, peer: SocketAddr, host: &str, port: u16) -> io::Result<()> {
     let t = Target::new(host, port);
-    let (mut remote, first, route) = if proxy::should_sniff(st, &t) {
+    let (mut remote, first, route, _lease) = if proxy::should_sniff(st, &t) {
         match proxy::sniff_connect(st, client, peer, "SOCKS5", &t, &OK_REPLY).await {
             Ok(Some(x)) => x,
             Ok(None) => return Ok(()),
@@ -150,7 +150,7 @@ async fn connect(st: &Arc<Shared>, client: &mut TcpStream, peer: SocketAddr, hos
             Ok(o) => {
                 client.write_all(&OK_REPLY).await?;
                 client.flush().await?;
-                (o.stream, Vec::new(), o.route)
+                (o.stream, Vec::new(), o.route, o.lease)
             }
             Err(e) => {
                 fail(client, reply_code(&e)).await?;

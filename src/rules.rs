@@ -206,6 +206,31 @@ impl IpSet {
     }
 }
 
+impl IpSet {
+    /// The largest aligned block (prefix >= `min_prefix`) that lies completely inside the merged
+    /// range containing `ip`, as (network address, prefix length). None if `ip` is not in the set.
+    pub fn block_containing(&self, ip: std::net::Ipv4Addr, min_prefix: u8) -> Option<(std::net::Ipv4Addr, u8)> {
+        let x = u32::from(ip);
+        let i = self.v4.partition_point(|r| r.0 <= x);
+        if i == 0 {
+            return None;
+        }
+        let (s, e) = self.v4[i - 1];
+        if x > e {
+            return None;
+        }
+        for prefix in min_prefix..=32u8 {
+            let mask: u32 = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix)) };
+            let base = x & mask;
+            let last = base | !mask;
+            if base >= s && last <= e {
+                return Some((std::net::Ipv4Addr::from(base), prefix));
+            }
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 pub struct DivertSet {
     pub domains: DomainSet,
@@ -365,5 +390,22 @@ mod tests {
         let dv2 = Diverts::default();
         assert_eq!(decide_host("ads.digikala.com", &lists, &dv2, &f2).route, Route::Router);
         assert_eq!(decide_host("ads.digikala.com", &lists, &dv2, &f).route, Route::Block);
+    }
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+
+    #[test]
+    fn largest_aligned_block_inside_a_range() {
+        let mut s = IpSet::default();
+        s.add_cidr("2.144.0.0/13").unwrap();
+        s.add_cidr("5.22.0.0/24").unwrap();
+        s.finish();
+        assert_eq!(s.block_containing("2.150.3.4".parse().unwrap(), 12), Some(("2.144.0.0".parse().unwrap(), 13)));
+        assert_eq!(s.block_containing("5.22.0.9".parse().unwrap(), 12), Some(("5.22.0.0".parse().unwrap(), 24)));
+        assert_eq!(s.block_containing("8.8.8.8".parse().unwrap(), 12), None);
+        assert_eq!(s.block_containing("2.150.3.4".parse().unwrap(), 16), Some(("2.150.0.0".parse().unwrap(), 16)));
     }
 }

@@ -170,6 +170,7 @@ async fn send_datagram(
     sent: &mut HashSet<(IpAddr, u16)>,
     seen: &mut HashSet<String>,
     seen_info: &mut HashSet<String>,
+    leases: &mut Vec<net::RouteLease>,
 ) {
     let (host, port, off) = match parse_udp_header(data) {
         Some(x) => x,
@@ -228,13 +229,28 @@ async fn send_datagram(
                     }
                 }
             };
-            sent.insert((ip, port));
+            let first_time = sent.insert((ip, port));
+            if first_time {
+                if let IpAddr::V4(v4) = ip {
+                    if leases.len() < 1024 {
+                        if let Some(l) = net::take_existing_lease(v4) {
+                            leases.push(l);
+                        }
+                    }
+                }
+            }
             let mut res = sock.send_to(payload, SocketAddr::new(ip, port)).await;
             let unreachable = matches!(&res, Err(e) if net::is_unreachable(e));
             if unreachable {
                 if let IpAddr::V4(v4) = ip {
-                    match net::ensure_host_route(nic, v4).await {
-                        Ok(()) => res = sock.send_to(payload, SocketAddr::new(ip, port)).await,
+                    let ir = cx.st.ir.load_full();
+                    match net::lease_route(nic, v4, ir.block_containing(v4, 12)).await {
+                        Ok(l) => {
+                            if leases.len() < 1024 {
+                                leases.push(l);
+                            }
+                            res = sock.send_to(payload, SocketAddr::new(ip, port)).await;
+                        }
                         Err(m) => log_once(
                             seen,
                             format!("[{}] UDP -> {}: no route through the modem and adding one failed: {}", cx.client_ip, t.display(), m),
@@ -357,6 +373,7 @@ pub async fn associate(st: &Arc<Shared>, ctrl: &mut TcpStream, peer: SocketAddr)
     let mut sent: HashSet<(IpAddr, u16)> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut seen_info: HashSet<String> = HashSet::new();
+    let mut leases: Vec<net::RouteLease> = Vec::new();
 
     loop {
         tokio::select! {
@@ -371,7 +388,7 @@ pub async fn associate(st: &Arc<Shared>, ctrl: &mut TcpStream, peer: SocketAddr)
                     continue;
                 }
                 client_addr = Some(from);
-                send_datagram(&cx, &cbuf[..n], &mut sent, &mut seen, &mut seen_info).await;
+                send_datagram(&cx, &cbuf[..n], &mut sent, &mut seen, &mut seen_info, &mut leases).await;
             }
             r = recv_opt(&router, &mut rbuf) => {
                 let (n, from) = match r {

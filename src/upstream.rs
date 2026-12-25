@@ -460,6 +460,9 @@ async fn connect_system(host: &str, port: u16) -> io::Result<TcpStream> {
             break;
         }
         let per = if a.is_ipv4() { left.min(Duration::from_secs(8)) } else { left.min(Duration::from_secs(4)) };
+        if let SocketAddr::V4(v4) = a {
+            crate::net::prepare_vpn_destination(*v4.ip()).await;
+        }
         let t_try = std::time::Instant::now();
         match tokio::time::timeout(per, TcpStream::connect(a)).await {
             Ok(Ok(s)) => {

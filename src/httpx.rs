@@ -1,6 +1,7 @@
 //! Inbound HTTP proxy: HTTPS via CONNECT (tunnel) and plain `http://` requests with real
 //! keep-alive (request/response framing is parsed, so connections are reused and no
 //! `Connection: close` is forced). Also holds the small buffered reader the UI server reuses.
+use crate::net::RouteLease;
 use crate::proxy::{self, ConnectError, Flow, Target};
 use crate::rules::Route;
 use crate::state::Shared;
@@ -358,6 +359,7 @@ struct Upstream {
     key: String,
     conn: Buffered<TcpStream>,
     route: Route,
+    _lease: Option<RouteLease>,
 }
 
 pub async fn handle(st: &Arc<Shared>, client: TcpStream, peer: SocketAddr) {
@@ -370,7 +372,7 @@ pub async fn handle(st: &Arc<Shared>, client: TcpStream, peer: SocketAddr) {
 
 async fn open_upstream(st: &Arc<Shared>, peer: SocketAddr, kind: &str, t: &Target) -> Result<Upstream, ConnectError> {
     let o = proxy::open_outbound(st, peer, kind, t).await?;
-    Ok(Upstream { key: t.display(), conn: Buffered::new(o.stream), route: o.route })
+    Ok(Upstream { key: t.display(), conn: Buffered::new(o.stream), route: o.route, _lease: o.lease })
 }
 
 async fn serve(st: &Arc<Shared>, client: TcpStream, peer: SocketAddr) -> io::Result<()> {
@@ -591,7 +593,7 @@ async fn connect_tunnel(st: &Arc<Shared>, c: Buffered<TcpStream>, peer: SocketAd
     let (mut client, rest) = c.into_parts();
     let t = Target::new(&host, port);
     let ok: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
-    let (mut remote, first, route) = if rest.is_empty() && proxy::should_sniff(st, &t) {
+    let (mut remote, first, route, _lease) = if rest.is_empty() && proxy::should_sniff(st, &t) {
         match proxy::sniff_connect(st, &mut client, peer, "CONNECT", &t, ok).await {
             Ok(Some(x)) => x,
             Ok(None) => return Ok(()),
@@ -603,7 +605,7 @@ async fn connect_tunnel(st: &Arc<Shared>, c: Buffered<TcpStream>, peer: SocketAd
             Ok(o) => {
                 client.write_all(ok).await?;
                 client.flush().await?;
-                (o.stream, rest, o.route)
+                (o.stream, rest, o.route, o.lease)
             }
             Err(e) => {
                 let (code, reason) = status_for(&e);
