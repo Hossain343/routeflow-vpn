@@ -7,7 +7,7 @@ use crate::net::{self, NicInfo};
 use crate::proxy::{self, ProxyHandle};
 use crate::rules::{Diverts, Flags, IpSet, ListInfo, ListSet};
 use crate::ui;
-use crate::update::{self, ReleaseMeta};
+use crate::update::{self, ForeignMeta, ReleaseMeta};
 use crate::upstream::{self, UpstreamMode, UpstreamResolver};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use std::net::SocketAddr;
@@ -63,6 +63,7 @@ pub struct Shared {
     pub proxy: AsyncMutex<Option<ProxyHandle>>,
     pub updating: AtomicBool,
     pub release: Mutex<Option<ReleaseMeta>>,
+    pub foreign_release: Mutex<Option<ForeignMeta>>,
     pub ui_addr: Mutex<Option<SocketAddr>>,
     pub ui_stop: Mutex<Option<watch::Sender<bool>>>,
     /// apply_settings asks for the panel to move; ui::restart_watcher carries it out
@@ -74,6 +75,7 @@ pub struct Shared {
 pub fn flags_of(s: &Settings) -> Flags {
     Flags {
         ads_block: s.ads_block,
+        foreign_ads_block: s.foreign_ads_block,
         use_proxy_category: s.use_proxy_category,
         domestic_tld_direct: s.domestic_tld_direct,
     }
@@ -94,6 +96,7 @@ impl Shared {
             proxy: AsyncMutex::new(None),
             updating: AtomicBool::new(false),
             release: Mutex::new(None),
+            foreign_release: Mutex::new(None),
             ui_addr: Mutex::new(None),
             ui_stop: Mutex::new(None),
             ui_restart: Notify::new(),
@@ -112,6 +115,7 @@ pub async fn bootstrap(st: &Arc<Shared>) {
     let _ = refresh_nic(st).await;
     rebuild_upstream(st);
     update::load_manifest(st);
+    update::load_foreign_manifest(st);
     if reload_lists(st).await.is_err() {
         log_warn!("no domain lists yet: press the update button in the settings UI (the *.ir rule and the divert files work meanwhile)");
     }
@@ -120,15 +124,16 @@ pub async fn bootstrap(st: &Arc<Shared>) {
 pub async fn reload_lists(st: &Arc<Shared>) -> Result<ListInfo, String> {
     let dir = st.paths.assets.clone();
     let pref = st.settings.load_full().list_source.clone();
-    let res = tokio::task::spawn_blocking(move || lists::build_listset(&dir, &pref))
+    let foreign = st.paths.data.join("foreign_ads.txt");
+    let res = tokio::task::spawn_blocking(move || lists::build_listset(&dir, &pref, &foreign))
         .await
         .map_err(|e| format!("list loader crashed: {}", e))?;
     match res {
         Ok(ls) => {
             let info = ls.info.clone();
             log_info!(
-                "lists loaded from {}: {} Iranian, {} ads, {} proxy-category domains",
-                info.source, info.iran, info.ads, info.proxy
+                "lists loaded from {}: {} Iranian, {} ads, {} foreign ads, {} proxy-category domains",
+                info.source, info.iran, info.ads, info.foreign_ads, info.proxy
             );
             for n in &info.notes {
                 log_info!("lists: {}", n);
@@ -267,6 +272,9 @@ pub async fn apply_settings(st: &Arc<Shared>, mut new: Settings) -> Result<Vec<S
             Err(e) => notes.push(format!("lists: {}", e)),
         }
     }
+    if old.foreign_ads_tier != new.foreign_ads_tier {
+        notes.push("foreign ads strength applies when you press its update button".to_string());
+    }
     let listen_changed = old.listen_host != new.listen_host
         || old.port != new.port
         || (new.listen_host.eq_ignore_ascii_case("auto") && nic_before != nic_after);
@@ -350,6 +358,33 @@ pub fn spawn_background(st: Arc<Shared>) {
                 last_try = Some(Instant::now());
                 log_info!("automatic update starting");
                 update::run(u.clone()).await;
+            }
+        }
+    });
+
+    let fgn = st.clone();
+    tokio::spawn(async move {
+        let mut last_try: Option<Instant> = None;
+        let mut tick = tokio::time::interval(Duration::from_secs(600));
+        loop {
+            tick.tick().await;
+            let hours = fgn.settings.load_full().foreign_auto_update_hours;
+            if hours == 0 || fgn.updating.load(Ordering::SeqCst) {
+                continue;
+            }
+            if let Some(t) = last_try {
+                if t.elapsed() < Duration::from_secs(3600) {
+                    continue;
+                }
+            }
+            let due = match fgn.foreign_release.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                Some(m) => crate::util::unix_secs().saturating_sub(m.installed_at) >= u64::from(hours) * 3600,
+                None => true,
+            };
+            if due {
+                last_try = Some(Instant::now());
+                log_info!("automatic foreign ads update starting");
+                update::run_foreign(fgn.clone()).await;
             }
         }
     });
@@ -462,8 +497,8 @@ pub async fn trace_snapshot(st: &Arc<Shared>) {
         s.listen_host, s.port, s.upstream, s.router_dns, s.nic_ip, s.router_ip
     ));
     t.push_str(&format!(
-        "rules: ads_block={} proxy_category={} domestic_tld_direct={} list_source={} sniff_sni={} udp={} buffer={}KB\n",
-        s.ads_block, s.use_proxy_category, s.domestic_tld_direct, s.list_source, s.sniff_sni, s.udp_enabled, s.relay_buffer_kb
+        "rules: ads_block={} foreign_ads_block={} proxy_category={} domestic_tld_direct={} list_source={} sniff_sni={} udp={} buffer={}KB\n",
+        s.ads_block, s.foreign_ads_block, s.use_proxy_category, s.domestic_tld_direct, s.list_source, s.sniff_sni, s.udp_enabled, s.relay_buffer_kb
     ));
     t.push_str(&format!(
         "real network card in use: {}\n",
@@ -475,10 +510,11 @@ pub async fn trace_snapshot(st: &Arc<Shared>) {
     t.push_str(&format!("VPN route (ip net): {}\n", up));
     t.push_str(&format!("Windows system proxy as read now: {}\n", sys));
     t.push_str(&format!(
-        "lists: source {} | {} Iranian, {} ads, {} proxy-category domains | {} Iranian IP ranges | divert router {}+{}, vpn {}+{}\n",
+        "lists: source {} | {} Iranian, {} ads, {} foreign ads, {} proxy-category domains | {} Iranian IP ranges | divert router {}+{}, vpn {}+{}\n",
         lists.info.source,
         lists.info.iran,
         lists.info.ads,
+        lists.info.foreign_ads,
         lists.info.proxy,
         ir.len(),
         dv.router.domains.len(),

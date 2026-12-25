@@ -28,7 +28,7 @@ fn clean_domain(d: &str) -> Option<String> {
         return None;
     }
     let bad = d.chars().any(|c| {
-        c.is_whitespace() || matches!(c, '/' | ':' | ',' | '*' | '[' | ']' | '@' | '\\' | '"' | '\'')
+        c.is_whitespace() || matches!(c, '/' | ':' | ',' | '*' | '[' | ']' | '@' | '\\' | '"' | '\'' | '|' | '^')
     });
     if bad || d.parse::<std::net::IpAddr>().is_ok() {
         return None;
@@ -59,7 +59,7 @@ fn keyword(k: &str) -> Entry {
 /// A bare name is treated as a suffix (it also covers subdomains).
 pub fn parse_domain_line(raw: &str) -> Entry {
     let mut line = raw.trim().trim_start_matches('\u{feff}').trim();
-    if line.is_empty() || line.starts_with('#') || line.starts_with("//") || line.starts_with(';') {
+    if line.is_empty() || line.starts_with('#') || line.starts_with("//") || line.starts_with(';') || line.starts_with('!') {
         return Entry::Skip;
     }
     if let Some(i) = line.find(" #") {
@@ -101,6 +101,20 @@ pub fn parse_domain_line(raw: &str) -> Entry {
     }
     if lower.starts_with("regexp:") {
         return Entry::Regex;
+    }
+    // Adblock-style domain rules (the HaGeZi foreign ads list): ||domain^ blocks the domain and
+    // all its subdomains, exactly our suffix entries. Exception rules (@@) are skipped on purpose
+    // (vpn_divert.json is the whitelist here), and rules with $ modifiers are skipped because a
+    // modifier (for one site only, third-party only, ...) cannot be honoured domain-wide safely.
+    if lower.starts_with("@@") {
+        return Entry::Skip;
+    }
+    if let Some(rest) = lower.strip_prefix("||") {
+        if rest.contains('$') {
+            return Entry::Skip;
+        }
+        let d = rest.strip_suffix('^').unwrap_or(rest);
+        return suffix(d);
     }
     let t = lower
         .strip_prefix("+.")
@@ -295,9 +309,45 @@ fn dat_entry(ty: u8, val: &str) -> Entry {
     }
 }
 
+/// Load the downloaded HaGeZi foreign ads list (data/foreign_ads.txt) into its own set.
+/// Missing or unreadable is not fatal: the Iranian lists still work, the note says why there is no foreign data.
+fn load_foreign_ads(path: &Path, set: &mut DomainSet, notes: &mut Vec<String>) {
+    if !path.exists() {
+        notes.push("foreign_ads.txt missing: foreign ads block has no data (press its update button)".into());
+        return;
+    }
+    match load_text_domains(path, set, false) {
+        Ok(_) => notes.push(format!("foreign ads: {} entries", set.len())),
+        Err(e) => notes.push(format!("foreign_ads.txt could not be loaded ({}): foreign ads block has no data", e)),
+    }
+}
+
+/// Validate a downloaded HaGeZi adblock file before it is installed: how many domain rules it
+/// really has, its version header, and whether it accidentally contains a canary domain that a
+/// blocklist must never block (google.com and friends). A wrong or truncated download (a captive
+/// portal page, an error page) fails here instead of replacing a good list.
+pub fn foreign_stats(bytes: &[u8]) -> Result<(usize, String, Option<&'static str>), String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("not valid UTF-8 ({})", e))?;
+    let mut set = DomainSet::default();
+    let mut stats = LoadStats::default();
+    let mut version = String::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("! Version:") {
+            version = v.trim().to_string();
+        }
+        add_entry_opt(&mut set, parse_domain_line(line), &mut stats, false);
+    }
+    for c in ["google.com", "github.com", "youtube.com", "facebook.com", "apple.com", "microsoft.com", "wikipedia.org"] {
+        if set.matches(c) {
+            return Ok((set.len(), version, Some(c)));
+        }
+    }
+    Ok((set.len(), version, None))
+}
+
 /// Build the domain tables from the downloaded release folder.
 /// `pref`: "auto" (iran.dat, falling back to the text files), "dat" or "text".
-pub fn build_listset(dir: &Path, pref: &str) -> Result<ListSet, String> {
+pub fn build_listset(dir: &Path, pref: &str, foreign_path: &Path) -> Result<ListSet, String> {
     let mut notes: Vec<String> = Vec::new();
     let dat = dir.join("iran.dat");
 
@@ -331,15 +381,18 @@ pub fn build_listset(dir: &Path, pref: &str) -> Result<ListSet, String> {
                     if stats.regex > 0 {
                         notes.push(format!("{} regexp rules in iran.dat are not supported and were skipped", stats.regex));
                     }
+                    let mut foreign_ads = DomainSet::default();
+                    load_foreign_ads(foreign_path, &mut foreign_ads, &mut notes);
                     let info = ListInfo {
                         source: "iran.dat".into(),
                         iran: iran.len(),
                         ads: ads.len(),
+                        foreign_ads: foreign_ads.len(),
                         proxy: proxy.len(),
                         regex_skipped: stats.regex,
                         notes,
                     };
-                    return Ok(ListSet { iran, ads, proxy, info });
+                    return Ok(ListSet { iran, ads, foreign_ads, proxy, info });
                 }
                 notes.push("iran.dat contained no Iranian categories".into());
             }
@@ -387,15 +440,18 @@ pub fn build_listset(dir: &Path, pref: &str) -> Result<ListSet, String> {
         notes.push(format!("{} keyword rules outside the ads list were ignored", stats.kw_ignored));
     }
     notes.push("text lists have no 'proxy' category".into());
+    let mut foreign_ads = DomainSet::default();
+    load_foreign_ads(foreign_path, &mut foreign_ads, &mut notes);
     let info = ListInfo {
         source: used.into(),
         iran: iran.len(),
         ads: ads.len(),
+        foreign_ads: foreign_ads.len(),
         proxy: 0,
         regex_skipped: stats.regex,
         notes,
     };
-    Ok(ListSet { iran, ads, proxy: DomainSet::default(), info })
+    Ok(ListSet { iran, ads, foreign_ads, proxy: DomainSet::default(), info })
 }
 
 // ----------------------------------------------------------------- divert files, RIPE
@@ -505,6 +561,24 @@ mod tests {
         assert_eq!(parse_domain_line("1.2.3.4"), Entry::Skip);
         assert_eq!(parse_domain_line("IP-CIDR,1.2.3.0/24"), Entry::Skip);
         assert_eq!(parse_domain_line("example.com # trailing"), Entry::Suffix("example.com".into()));
+        // HaGeZi adblock format (foreign ads)
+        assert_eq!(parse_domain_line("||ads.example.com^"), Entry::Suffix("ads.example.com".into()));
+        assert_eq!(parse_domain_line("@@||ads.example.com^"), Entry::Skip);
+        assert_eq!(parse_domain_line("||ads.example.com^$third-party"), Entry::Skip);
+        assert_eq!(parse_domain_line("||1.2.3.4^"), Entry::Skip);
+        assert_eq!(parse_domain_line("! Title: HaGeZi"), Entry::Skip);
+        assert_eq!(parse_domain_line("[Adblock Plus]"), Entry::Skip);
+    }
+
+    #[test]
+    fn foreign_stats_counts_and_canary() {
+        let good = b"[Adblock Plus]\n! Version: 2026.1\n||ads.example.com^\n||doubleclick.net^\n@@||x.com^\n".as_slice();
+        let (n, v, canary) = foreign_stats(good).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(v, "2026.1");
+        assert_eq!(canary, None);
+        let bad = b"||google.com^\n".as_slice();
+        assert_eq!(foreign_stats(bad).unwrap().2, Some("google.com"));
     }
 
     fn varint(mut v: u64) -> Vec<u8> {

@@ -77,6 +77,22 @@ pre#log{background:#0d1117;color:#c9d1d9;padding:10px;border-radius:8px;max-heig
 </div>
 
 <div class="card">
+  <h2>Foreign ads (HaGeZi) <span class="mut">تبلیغات خارجی</span></h2>
+  <div id="foreigninfo" class="mut"></div>
+  <div style="margin:10px 0"><button class="primary" id="foreignupdate">اپدیت تبلیغات خارجی / Update foreign ads</button> <span id="foreignupstate" class="mut"></span></div>
+  <div class="grid2">
+    <div>
+      <div class="chk"><input type="checkbox" id="foreign_ads_block"><label for="foreign_ads_block">Block foreign ads and trackers (HaGeZi list, through the VPN too)</label></div>
+      <div class="row" style="grid-template-columns:170px 1fr"><label>Strength</label><select id="foreign_ads_tier"><option value="pro">Pro (recommended)</option><option value="normal">Normal (less breakage)</option><option value="light">Light (minimal)</option><option value="proplus">Pro++ (aggressive)</option><option value="ultimate">Ultimate (maximum)</option></select></div>
+    </div>
+    <div>
+      <div class="row" style="grid-template-columns:200px 1fr"><label>Auto update (hours, 0=off)</label><input type="number" id="foreign_auto_update_hours" min="0"></div>
+      <p class="mut">Downloads the HaGeZi blocklist (about 6 MB) through the same route as the IP lists, checks it, and only then activates it. Settings apply with Save and apply below; the strength takes effect on the next foreign update. If a site breaks, free its domain in vpn_divert.json.</p>
+    </div>
+  </div>
+</div>
+
+<div class="card">
   <h2>Proxy settings</h2>
   <div class="row"><label>Listen address (auto = eth ip)</label><input type="text" id="listen_host"><span></span></div>
   <div class="row"><label>Proxy port (SOCKS5 + HTTP)</label><input type="number" id="port"><span></span></div>
@@ -136,9 +152,9 @@ pre#log{background:#0d1117;color:#c9d1d9;padding:10px;border-radius:8px;max-heig
 (function(){
 const token = '__TOKEN__';
 const $ = id => document.getElementById(id);
-const BOOLS = ['udp_enabled','ads_block','use_proxy_category','domestic_tld_direct','download_all_assets','update_ripe','sniff_sni','log_connections','autostart_proxy','open_ui_on_start'];
-const NUMS = ['relay_buffer_kb','port','auto_update_hours','idle_timeout_secs','ui_port'];
-const TEXTS = ['listen_host','username','password','upstream','upstream_user','upstream_pass','router_dns','nic_ip','router_ip','release_tag','list_source','ui_listen','ui_password'];
+const BOOLS = ['udp_enabled','ads_block','foreign_ads_block','use_proxy_category','domestic_tld_direct','download_all_assets','update_ripe','sniff_sni','log_connections','autostart_proxy','open_ui_on_start'];
+const NUMS = ['relay_buffer_kb','port','auto_update_hours','idle_timeout_secs','ui_port','foreign_auto_update_hours'];
+const TEXTS = ['listen_host','username','password','upstream','upstream_user','upstream_pass','router_dns','nic_ip','router_ip','release_tag','list_source','ui_listen','ui_password','foreign_ads_tier'];
 let state = null, filled = false, dirty = false;
 
 async function api(method, path, body){
@@ -179,12 +195,15 @@ function render(){
   $('link').value = link();
   const L = state.lists, D = state.diverts, R = state.release;
   $('listinfo').textContent = (R ? 'Release '+R.tag+' installed '+R.installed_at+' ('+R.verified+'/'+R.files+' files checksum-verified)' : 'No release downloaded yet - press the button')
-    + '  |  source '+(L.source||'-')+': '+L.iran+' Iranian, '+L.ads+' ads, '+L.proxy+' proxy-category domains  |  '+state.ranges+' Iranian IP ranges'
+    + '  |  source '+(L.source||'-')+': '+L.iran+' Iranian, '+L.ads+' ads, '+L.foreign_ads+' foreign ads, '+L.proxy+' proxy-category domains  |  '+state.ranges+' Iranian IP ranges'
     + '  |  divert: router '+D.router_domains+'+'+D.router_ranges+', vpn '+D.vpn_domains+'+'+D.vpn_ranges;
   $('upstate').textContent = state.updating ? 'updating...' : '';
   $('tracesave').textContent = state.trace_file ? 'Stop routing debug log' : 'Routing debug log';
   $('tracesave').className = state.trace_file ? 'primary' : '';
   $('tracesaveinfo').textContent = state.trace_file ? 'Recording routing details to '+state.trace_file : 'Records how every connection is routed (DNS answers, addresses tried, sockets, timings, route-table changes) into routing.log, routing2.log ... next to the program. Switch it on, reproduce the problem, switch it off.';
+  const F = state.foreign;
+  $('foreigninfo').textContent = F ? 'HaGeZi '+F.tier+' - version '+F.version+' - '+F.entries+' domains - updated '+F.installed_at+' ('+(F.size/1048576).toFixed(1)+' MB)' : 'No foreign ads list downloaded yet - press the button below. It is checked before it is activated; blocked domains can be freed in vpn_divert.json.';
+  $('foreignupstate').textContent = state.updating ? 'updating...' : '';
   $('failsave').textContent = state.fail_file ? 'Stop fail logs' : 'Fail logs';
   $('failsave').className = state.fail_file ? 'primary' : '';
   $('failsaveinfo').textContent = state.fail_file ? 'Recording only blocked/failed connections to '+state.fail_file : 'Records ONLY connections that were blocked or failed into fails.log, fails2.log ... next to the program. Successful connections are not saved. Switch it on, reproduce the problem, switch it off.';
@@ -194,6 +213,7 @@ function render(){
   $('logsave').className = state.log_file ? 'primary' : '';
   $('logsaveinfo').textContent = state.log_file ? 'Saving every line to '+state.log_file : 'Press it, reproduce the problem, press again. Each start makes a new file next to the program: logs.log, logs2.log, logs3.log ...';
   $('update').disabled = state.updating;
+  $('foreignupdate').disabled = state.updating;
   $('stats').textContent = 'open '+st.active+' | total '+st.total+' | modem '+st.router+' | VPN '+st.vpn+' | blocked '+st.blocked+' | failed '+st.failed
     + ' | up '+fmtB(st.bytes_up)+' | down '+fmtB(st.bytes_down)+' | DNS cache '+state.dns_cache;
   if(!filled) fillForm(state.settings);
@@ -251,6 +271,10 @@ $('chkgo').onclick = async () => {
 $('update').onclick = async () => {
   if(dirty && !confirm('You have unsaved settings. Update uses the saved settings. Continue?')) return;
   const r = await api('POST','/api/update'); if(r.ok===false) say($('msg'), r.error, true); poll();
+};
+$('foreignupdate').onclick = async () => {
+  if(dirty && !confirm('You have unsaved settings. Update uses the saved settings. Continue?')) return;
+  const r = await api('POST','/api/foreign-update'); if(r.ok===false) say($('foreignupstate'), r.error, true); poll();
 };
 $('quit').onclick = async () => { if(confirm('Stop the proxy and close the program?')){ await api('POST','/api/quit'); } };
 async function loadDivert(w){ const r = await api('GET','/api/divert?which='+w); if(r.text!==undefined) $('t_'+w).value = r.text; }
